@@ -76,6 +76,7 @@ def register_flags(flag_values=None):
             "use_online_voltage_loss": (True, "Must match the checkpoint's state inputs."),
             "restore_runtime_dtype_cast": (True, "Allow in-memory checkpoint dtype conversion."),
             "bmtk_compat_lgn": (True, "Use BMTK-compatible LGN probabilities."),
+            "record_voltages": (True, "Save voltages; --norecord_voltages writes spikes only."),
         },
     }
     for kind, items in definitions.items():
@@ -147,10 +148,13 @@ def record_simulation(output_path, flags, neuron_ids, bmtk_ids, initial_state, s
         options = dict(chunks=(time_chunk, neuron_chunk), compression="gzip",
                        compression_opts=1, shuffle=True)
         spikes = recording.create_dataset("spikes", shape, dtype=np.uint8, **options)
-        voltages = recording.create_dataset("voltages", shape, dtype=np.float16, **options)
-        voltages.attrs["units"] = "dimensionless normalized membrane voltage"
-        voltages.attrs["reset"] = 0.0
-        voltages.attrs["threshold"] = 1.0
+        # The model still computes voltages; --norecord_voltages only skips saving them.
+        record_voltages = getattr(flags, "record_voltages", True)
+        if record_voltages:
+            voltages = recording.create_dataset("voltages", shape, dtype=np.float16, **options)
+            voltages.attrs["units"] = "dimensionless normalized membrane voltage"
+            voltages.attrs["reset"] = 0.0
+            voltages.attrs["threshold"] = 1.0
         recording.attrs.update(
             data_dir=str(Path(flags.data_dir).expanduser().resolve()),
             checkpoint=checkpoint, dt_ms=1, warmup_ms=flags.warmup_ms,
@@ -171,13 +175,14 @@ def record_simulation(output_path, flags, neuron_ids, bmtk_ids, initial_state, s
                 chunk_start = perf_counter()
                 length = min(flags.seq_len, flags.duration_ms - start)
                 state, chunk_spikes, chunk_voltages = step(state, length, True)
-                if np.shape(chunk_spikes) != (length, n_neurons) or np.shape(chunk_voltages) != (length, n_neurons):
+                if np.shape(chunk_spikes) != (length, n_neurons) or (
+                        record_voltages and np.shape(chunk_voltages) != (length, n_neurons)):
                     raise ValueError("Rollout outputs do not match the requested time/neuron shape.")
                 write_chunks(recording, pending, end)
-                pending = [
-                    *deflate_chunks(pool, spikes, start, np.asarray(chunk_spikes, np.uint8)[:, columns]),
-                    *deflate_chunks(pool, voltages, start, np.asarray(chunk_voltages, np.float16)[:, columns]),
-                ]
+                pending = deflate_chunks(pool, spikes, start, np.asarray(chunk_spikes, np.uint8)[:, columns])
+                if record_voltages:
+                    pending += deflate_chunks(pool, voltages, start,
+                                              np.asarray(chunk_voltages, np.float16)[:, columns])
                 end = start + length
                 now = perf_counter()
                 try:
