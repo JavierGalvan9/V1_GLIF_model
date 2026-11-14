@@ -1,4 +1,4 @@
-"""Record continuous gray-screen activity for PRG analysis.
+"""Record continuous gray-screen (or drifting-grating) activity for PRG analysis.
 
 Example (from the repository root)::
 
@@ -48,8 +48,8 @@ def register_flags(flag_values=None):
             "neurons_per_output": (16, "Training model readout population size."),
             "cue_duration": (40, "Training model readout cue duration."),
             "seq_len": (500, "Maximum steps per rollout and disk write (1 ms/step)."),
-            "warmup_ms": (5000, "Discarded gray-screen settling time in ms."),
-            "duration_ms": (60000, "Recorded gray-screen duration in ms."),
+            "warmup_ms": (5000, "Discarded settling time in ms (same stimulus as the recording)."),
+            "duration_ms": (60000, "Recorded duration in ms."),
             "seed": (3000, "Network seed; must match the training run."),
             "run_session": (0, "Noise stream offset for repeat recordings."),
             "max_delay": (0, "Maximum synaptic delay; 0 derives it from the data."),
@@ -62,6 +62,10 @@ def register_flags(flag_values=None):
             "recurrent_dampening_factor": (1.0, "Training recurrent damping."),
             "gauss_std": (0.28, "Training surrogate Gaussian width."),
             "lr_scale": (1.0, "Training model weight parameterization scale."),
+            "grating_angle": (0.0, "Drifting-grating direction in degrees (--stimulus grating)."),
+            "temporal_f": (2.0, "Drifting-grating temporal frequency in Hz."),
+            "cpd": (0.04, "Drifting-grating spatial frequency in cycles per degree."),
+            "contrast": (0.8, "Drifting-grating contrast."),
         },
         "boolean": {
             "caching": (True, "Reuse cached network data."),
@@ -84,6 +88,7 @@ def register_flags(flag_values=None):
         for name, (default, help_text) in items.items():
             define(name, default, help_text, flag_values=flag_values)
     enums = {
+        "stimulus": ("gray", ["gray", "grating"]),
         "dtype": ("float32", ["float16", "float32"]),
         "acceleration": ("auto", ["auto", "cuda", "tensorflow"]),
         "integration_scheme": ("exact", ["exact", "euler"]),
@@ -110,6 +115,14 @@ def validate_flags(flags):
         raise ValueError("--warmup_ms and --neurons must be nonnegative.")
     if not np.isfinite(flags.plot_core_radius) or flags.plot_core_radius <= 0:
         raise ValueError("--plot_core_radius must be finite and positive.")
+    if flags.stimulus == "grating":
+        # Every rollout reuses one seq_len block of LGN probabilities, so the drift stays
+        # continuous only if each rollout covers whole cycles from the same phase.
+        cycles = flags.seq_len * flags.temporal_f / 1000
+        if flags.temporal_f <= 0 or abs(cycles - round(cycles)) > 1e-9:
+            raise ValueError("--stimulus grating needs --seq_len to hold whole drift cycles.")
+        if flags.warmup_ms % flags.seq_len or flags.duration_ms % flags.seq_len:
+            raise ValueError("--stimulus grating needs --warmup_ms and --duration_ms in whole --seq_len.")
     if flags.output_file and Path(flags.output_file).expanduser().exists():
         raise FileExistsError(flags.output_file)
 
@@ -285,6 +298,23 @@ def make_step(model, probability, dtype, *, seed=3000, run_session=0, strategy=N
     return step
 
 
+def grating_lgn_probabilities(flags, stim_dataset):
+    """LGN spike probabilities [seq_len, n_input] of a steady drifting grating.
+
+    The LGN filters run over a lead-in of whole seq_len blocks of the same grating,
+    which is cut off, so the block has no onset transient and tiles seamlessly.
+    """
+    import tensorflow as tf
+
+    lead = flags.seq_len * math.ceil(1000 / flags.seq_len)
+    grating = stim_dataset.DriftingGratingLGN(
+        lead + flags.seq_len, 0, 0, n_input=flags.n_input, data_dir=flags.data_dir,
+        temporal_f=flags.temporal_f, cpd=flags.cpd, contrast=flags.contrast,
+        bmtk_compat=flags.bmtk_compat_lgn, dtype=tf.float32, lgn_backend=flags.lgn_backend)
+    rates = tf.cast(grating.firing_rates(flags.grating_angle, 0.0), tf.float32)[lead:]
+    return -tf.math.expm1(-rates / 1000.0)
+
+
 def main(_):
     flags = absl_flags.FLAGS
     validate_flags(flags)
@@ -396,11 +426,14 @@ def main(_):
                 )
             else:
                 tf_utils.restore_and_rebase(tf.train.Checkpoint(model=model), checkpoint, model)
-        probability = stim_dataset.load_or_compute_spontaneous_lgn_probabilities(
-            seq_len=flags.seq_len, n_input=flags.n_input, data_dir=flags.data_dir,
-            bmtk_compat=flags.bmtk_compat_lgn, seed=flags.seed,
-            output_dtype=tf.float32, lgn_backend=flags.lgn_backend,
-        )
+        if flags.stimulus == "grating":
+            probability = grating_lgn_probabilities(flags, stim_dataset)
+        else:
+            probability = stim_dataset.load_or_compute_spontaneous_lgn_probabilities(
+                seq_len=flags.seq_len, n_input=flags.n_input, data_dir=flags.data_dir,
+                bmtk_compat=flags.bmtk_compat_lgn, seed=flags.seed,
+                output_dtype=tf.float32, lgn_backend=flags.lgn_backend,
+            )
         step = make_step(model, probability, dtype, seed=flags.seed,
                          run_session=flags.run_session, strategy=strategy)
         initial_state = model.get_layer("rsnn").cell.zero_state(1, dtype=dtype)
