@@ -12,7 +12,7 @@ import h5py
 import numpy as np
 import pytest
 
-from PRG import long_gray_simulation as gray
+from PRG import long_simulation as recorder
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +36,7 @@ def test_exact_durations_state_continuity_and_canonical_columns(tmp_path):
         return state + n_steps, values % 2, values / 10
 
     output = tmp_path / "recording.hdf5"
-    final_state = gray.record_simulation(
+    final_state = recorder.record_simulation(
         output, flags, np.array([5, 1, 3]), np.array([2, 0, 1]), 0, step,
         checkpoint="test/ckpt-1",
     )
@@ -64,7 +64,7 @@ def test_exact_durations_state_continuity_and_canonical_columns(tmp_path):
         assert saved.attrs["checkpoint"] == "test/ckpt-1"
     original = output.read_bytes()
     with pytest.raises(FileExistsError):
-        gray.record_simulation(output, flags, [0], [0], 0, step)
+        recorder.record_simulation(output, flags, [0], [0], 0, step)
     assert output.read_bytes() == original
 
 
@@ -78,7 +78,7 @@ def test_incomplete_recording_reports_only_committed_chunks(tmp_path):
 
     output = tmp_path / "partial.hdf5"
     with pytest.raises(RuntimeError, match="interrupted"):
-        gray.record_simulation(output, flags, [0], [0], 0, step)
+        recorder.record_simulation(output, flags, [0], [0], 0, step)
     with h5py.File(output, "r") as saved:
         assert saved.attrs["completed_steps"] == 4
         np.testing.assert_array_equal(saved["voltages"][:4], 1)
@@ -99,7 +99,7 @@ def test_notebook_loads_windows_and_derives_types_from_shuffled_bmtk_ids(tmp_pat
     def step(state, n_steps, record):
         return state + n_steps, np.ones((n_steps, 3)), np.zeros((n_steps, 3))
 
-    gray.record_simulation(
+    recorder.record_simulation(
         output, recording_flags(tmp_path), [0, 1, 2], [2, 0, 1], 0, step,
     )
     namespace = dict(
@@ -144,13 +144,21 @@ def test_tiny_glif_state_only_warmup_matches_uninterrupted_rollout(tmp_path):
     rsnn = model.get_layer("rsnn")
     sequence_model = models.build_sequence_and_state_model(model, rsnn)
     zero_state = tuple(rsnn.cell.zero_state(1, tf.float32))
-    step = gray.make_step(model, tf.ones((4, 1), tf.float32), tf.float32, seed=7)
+    windows = []
+
+    def stimulus(start, n_steps):
+        windows.append((start, n_steps))
+        return tf.ones((n_steps, 1), tf.float32)
+
+    step = recorder.make_step(model, stimulus, tf.float32, seed=7)
 
     output = tmp_path / "tiny.hdf5"
-    final_state = gray.record_simulation(
+    final_state = recorder.record_simulation(
         output, recording_flags(tmp_path), [1, 0], [1, 0], zero_state, step,
     )
     assert int(rsnn.cell.noise_stream) == 5  # Warm-up and recording use fresh draws.
+    # One stimulus clock runs from the first warm-up step through the recording.
+    assert windows == [(0, 4), (4, 1), (5, 4), (9, 4), (13, 3)]
     reference = tf.nest.flatten(sequence_model([tf.ones((1, 16, 1)), *zero_state]))
     with h5py.File(output, "r") as saved:
         np.testing.assert_array_equal(saved["spikes"][:], reference[0][0, 5:, ::-1])
@@ -162,30 +170,86 @@ def test_tiny_glif_state_only_warmup_matches_uninterrupted_rollout(tmp_path):
 
 
 @pytest.mark.parametrize("arguments", [
-    [], ["--duration_ms=0", "--evaluate_untrained"],
-    ["--warmup_ms=-1", "--evaluate_untrained"],
-    ["--seq_len=0", "--evaluate_untrained"],
-    ["--n_input=17401", "--evaluate_untrained"],
-    ["--restore_from=test", "--evaluate_untrained"],
+    ["--duration_ms=0"], ["--warmup_ms=-1"], ["--seq_len=0"], ["--n_input=17401"],
+    *(["--stimulus=drifting_grating", argument] for argument in (
+        "--contrast=0", "--contrast=1.5", "--cpd=0", "--temporal_f=-1", "--phase=nan",
+        "--orientation=inf",
+    )),
 ])
 def test_invalid_cli_settings_are_rejected(arguments):
     from absl import flags
 
-    options = gray.register_flags(flags.FlagValues())
-    options(["long_gray_simulation.py", *arguments])
+    options = recorder.register_flags(flags.FlagValues())
+    options(["long_simulation.py", *arguments])
     with pytest.raises(ValueError):
-        gray.validate_flags(options)
+        recorder.validate_flags(options)
 
 
 def test_cli_defaults():
     from absl import flags
 
-    options = gray.register_flags(flags.FlagValues())
-    options(["long_gray_simulation.py", "--evaluate_untrained"])
-    gray.validate_flags(options)
+    options = recorder.register_flags(flags.FlagValues())
+    options(["long_simulation.py"])
+    recorder.validate_flags(options)
     assert (options.warmup_ms, options.duration_ms, options.seq_len) == (5000, 60000, 500)
     assert (options.neurons, options.plot_core_radius, options.dtype) == (203816, 400, "float32")
     assert options.hard_reset is True
+    assert options.stimulus == "gray"
+    grating = (options.orientation, options.phase, options.temporal_f, options.cpd,
+               options.contrast, options.rotation)
+    assert grating == (0, 0, 2, 0.04, 0.8, "cw")
+
+
+def test_drifting_grating_stimulus_reaches_phase_at_first_saved_sample(monkeypatch):
+    import stim_dataset
+
+    built = {}
+
+    class Grating:
+        def __init__(self, **kwargs):
+            built.update(kwargs)
+            self.probabilities = "window function"
+
+    monkeypatch.setattr(stim_dataset, "ContinuousDriftingGratingLGN", Grating)
+    flags = SimpleNamespace(
+        orientation=45.0, phase=30.0, temporal_f=2.0, cpd=0.04, contrast=0.8, rotation="cw",
+        warmup_ms=1250, n_input=8, data_dir="data", bmtk_compat_lgn=True, lgn_backend="grating",
+    )
+    probabilities, attrs = recorder.STIMULI["drifting_grating"](flags)
+    assert probabilities == "window function"
+    # 2.5 drift cycles of warm-up end at --phase: the onset phase is half a cycle on.
+    assert built["phase"] == 210.0
+    assert (built["orientation"], built["rotation"], built["lgn_backend"]) == (45.0, "cw", "grating")
+    assert attrs | {"stimulus_description": None} == dict(
+        stimulus="drifting_grating", orientation=45.0, phase=30.0, temporal_f=2.0,
+        cpd=0.04, contrast=0.8, rotation="cw", stimulus_description=None,
+    )
+
+
+@pytest.mark.parametrize("backend", ["tensorflow", "grating"])
+def test_continuous_grating_windows_join_into_one_uninterrupted_grating(backend):
+    import tensorflow as tf
+
+    import stim_dataset
+    from v1_model_utils import cuda_lgn
+
+    if backend == "grating" and not cuda_lgn.available(cuda_lgn.GRATING):
+        pytest.skip("The CUDA grating LGN op needs a GPU.")
+    kwargs = dict(n_input=2000, data_dir=str(REPO_ROOT / "GLIF_network_nll_full"),
+                  temporal_f=2, dtype=tf.float32, lgn_backend=backend)
+    if not (REPO_ROOT / "GLIF_network_nll_full/tf_data/temporal_kernels_120x80_n2000.pkl").exists():
+        pytest.skip("The 2000-unit LGN caches are not available.")
+    continuous = stim_dataset.ContinuousDriftingGratingLGN(orientation=30, phase=75, **kwargs)
+    assert 0 < continuous.memory < 700
+    lengths = [300, 300, 300, 300, 150]  # Windows past the LGN memory and a short last one.
+    starts = np.cumsum([0, *lengths[:-1]])
+    windows = tf.concat([continuous.probabilities(int(start), n_steps)
+                         for start, n_steps in zip(starts, lengths)], axis=0)
+    total = sum(lengths)
+    reference = stim_dataset.DriftingGratingLGN(total, 0, 0, **kwargs).batch_probabilities(
+        tf.constant([[30.0]]), tf.constant([75.0]))[0]
+    assert windows.shape == reference.shape == (total, 2000)
+    np.testing.assert_allclose(windows, reference, rtol=1e-4, atol=1e-6)
 
 
 def test_main_restores_a_checkpoint_into_compact_core_output(tmp_path, monkeypatch):
@@ -209,15 +273,15 @@ def test_main_restores_a_checkpoint_into_compact_core_output(tmp_path, monkeypat
     checkpoint_dir.mkdir()
     checkpoint = tf.train.Checkpoint(model=source).save(str(checkpoint_dir / "ckpt"))
     output = tmp_path / "main.hdf5"
-    options = gray.register_flags(flags.FlagValues())
+    options = recorder.register_flags(flags.FlagValues())
     options([
-        "long_gray_simulation.py", f"--restore_from={checkpoint_dir}",
+        "long_simulation.py", f"--restore_from={checkpoint_dir}",
         f"--data_dir={tmp_path}", f"--output_file={output}",
         "--n_input=1", "--neurons=2", "--seq_len=4", "--warmup_ms=3",
         "--duration_ms=7", "--acceleration=tensorflow", "--neuron_layout=canonical",
         "--lgn_backend=tensorflow", "--seed=7",
     ])
-    monkeypatch.setattr(gray, "absl_flags", SimpleNamespace(FLAGS=options))
+    monkeypatch.setattr(recorder, "absl_flags", SimpleNamespace(FLAGS=options))
     monkeypatch.setattr(cuda_caches, "configure_cuda_caches", lambda: None)
     monkeypatch.setattr(tf_utils, "print_tensorflow_runtime_info", lambda: None)
     monkeypatch.setattr(load_sparse, "cached_load_v1", lambda *a, **k: (network, lgn, background))
@@ -235,7 +299,7 @@ def test_main_restores_a_checkpoint_into_compact_core_output(tmp_path, monkeypat
         return model
 
     monkeypatch.setattr(models, "create_model", capture_model)
-    gray.main(None)
+    recorder.main(None)
     assert len(built) == 2  # Compact recorder and full-width checkpoint donor.
     np.testing.assert_array_equal(
         built[0].get_layer("rsnn").cell.input_weight_values, [3.5, 4.5],
@@ -243,18 +307,24 @@ def test_main_restores_a_checkpoint_into_compact_core_output(tmp_path, monkeypat
     with h5py.File(output, "r") as saved:
         assert saved.attrs["checkpoint"] == checkpoint
         assert saved.attrs["completed_steps"] == 7
+        assert saved.attrs["stimulus"] == "gray"
         assert saved["spikes"].shape == saved["voltages"].shape == (7, 1)
         np.testing.assert_array_equal(saved["neuron_ids"][:], [1])
         np.testing.assert_array_equal(saved["bmtk_ids"][:], [0])
 
 
+@pytest.mark.parametrize("stimulus_arguments, stimulus", [
+    ([], "gray"),
+    (["--stimulus", "gray", "--stimulus=drifting_grating"], "drifting_grating"),
+])
 @pytest.mark.parametrize("with_compiler_hook", [False, True])
-def test_launcher_quotes_arguments_without_submitting_a_job(tmp_path, with_compiler_hook):
+def test_launcher_quotes_arguments_without_submitting_a_job(
+        tmp_path, with_compiler_hook, stimulus_arguments, stimulus):
     project = tmp_path / "project with spaces"
     scripts = project / "PRG"
     scripts.mkdir(parents=True)
-    launcher = scripts / "long_gray_simulation.sh"
-    launcher.write_text((REPO_ROOT / "PRG/long_gray_simulation.sh").read_text())
+    launcher = scripts / "long_simulation.sh"
+    launcher.write_text((REPO_ROOT / "PRG/long_simulation.sh").read_text())
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     conda_base = tmp_path / "conda"
@@ -289,7 +359,7 @@ def test_launcher_quotes_arguments_without_submitting_a_job(tmp_path, with_compi
         }
         environment["CONDA_PREFIX"] = sys.prefix
     result = subprocess.run(
-        ["bash", str(launcher), "--restore_from", checkpoint],
+        ["bash", str(launcher), *stimulus_arguments, "--restore_from", checkpoint],
         env=environment, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
@@ -298,10 +368,12 @@ def test_launcher_quotes_arguments_without_submitting_a_job(tmp_path, with_compi
         "-g", "1", "-G", "rtx3090", "-c", "8", "-m", "80", "-t", "1:00",
     ]
     command = shlex.split(submitted[-1])
-    assert command[:3] == ["python3", "-u", "PRG/long_gray_simulation.py"]
+    assert command[:3] == ["python3", "-u", "PRG/long_simulation.py"]
     assert command[-2:] == ["--restore_from", checkpoint]
     assert command[3] == "--output_file"
-    assert str(project / "PRG/results") in command[4]
+    assert command[5:-2] == stimulus_arguments
+    assert str(project / f"PRG/results/prg_{stimulus}_") in command[4]
+    assert submitted[submitted.index("-j") + 1].startswith(f"prg_{stimulus}_")
     assert submitted[submitted.index("-o") + 1].startswith("PRG/Out/")
     assert submitted[submitted.index("-e") + 1].startswith("PRG/Error/")
     assert (project / "PRG/Out").is_dir() and (project / "PRG/Error").is_dir()

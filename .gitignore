@@ -176,3 +176,4 @@ Neuropixels_data/rf_monitor_positions.ipynb
 .gitignore
 synaptic_data/tau_basis_old.npy
 Technical_paper/
+stim_dataset_v1lm.py

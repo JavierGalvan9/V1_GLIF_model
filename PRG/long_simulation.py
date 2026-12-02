@@ -1,8 +1,11 @@
-"""Record continuous gray-screen (or drifting-grating) activity for PRG analysis.
+"""Record continuous activity under one stimulus for PRG analysis.
 
 Example (from the repository root)::
 
-    python3 PRG/long_gray_simulation.py [--restore_from /path/to/Best_model]
+    python3 PRG/long_simulation.py [--stimulus drifting_grating] [--restore_from /path/to/Best_model]
+
+The stimulus (``STIMULI``) is shown from the first warm-up step and continues
+without interruption through the recording; only the recording is saved.
 
 Match the training run's network selection, seed, readout, integration scheme,
 and online-voltage-penalty settings when restoring a checkpoint. Only the
@@ -48,7 +51,7 @@ def register_flags(flag_values=None):
             "neurons_per_output": (16, "Training model readout population size."),
             "cue_duration": (40, "Training model readout cue duration."),
             "seq_len": (500, "Maximum steps per rollout and disk write (1 ms/step)."),
-            "warmup_ms": (5000, "Discarded settling time in ms (same stimulus as the recording)."),
+            "warmup_ms": (5000, "Unsaved settling time in ms under the recorded stimulus."),
             "duration_ms": (60000, "Recorded duration in ms."),
             "seed": (3000, "Network seed; must match the training run."),
             "run_session": (0, "Noise stream offset for repeat recordings."),
@@ -62,10 +65,11 @@ def register_flags(flag_values=None):
             "recurrent_dampening_factor": (1.0, "Training recurrent damping."),
             "gauss_std": (0.28, "Training surrogate Gaussian width."),
             "lr_scale": (1.0, "Training model weight parameterization scale."),
-            "grating_angle": (0.0, "Drifting-grating direction in degrees (--stimulus grating)."),
+            "orientation": (0.0, "Drifting-grating direction in degrees."),
+            "phase": (0.0, "Drifting-grating phase in degrees at the first saved sample."),
             "temporal_f": (2.0, "Drifting-grating temporal frequency in Hz."),
             "cpd": (0.04, "Drifting-grating spatial frequency in cycles per degree."),
-            "contrast": (0.8, "Drifting-grating contrast."),
+            "contrast": (0.8, "Drifting-grating contrast, in (0, 1]."),
         },
         "boolean": {
             "caching": (True, "Reuse cached network data."),
@@ -88,7 +92,8 @@ def register_flags(flag_values=None):
         for name, (default, help_text) in items.items():
             define(name, default, help_text, flag_values=flag_values)
     enums = {
-        "stimulus": ("gray", ["gray", "grating"]),
+        "stimulus": ("gray", ["gray", "drifting_grating"]),
+        "rotation": ("cw", ["cw", "ccw"]),
         "dtype": ("float32", ["float16", "float32"]),
         "acceleration": ("auto", ["auto", "cuda", "tensorflow"]),
         "integration_scheme": ("exact", ["exact", "euler"]),
@@ -115,26 +120,24 @@ def validate_flags(flags):
         raise ValueError("--warmup_ms and --neurons must be nonnegative.")
     if not np.isfinite(flags.plot_core_radius) or flags.plot_core_radius <= 0:
         raise ValueError("--plot_core_radius must be finite and positive.")
-    if flags.stimulus == "grating":
-        # Every rollout reuses one seq_len block of LGN probabilities, so the drift stays
-        # continuous only if each rollout covers whole cycles from the same phase.
-        cycles = flags.seq_len * flags.temporal_f / 1000
-        if flags.temporal_f <= 0 or abs(cycles - round(cycles)) > 1e-9:
-            raise ValueError("--stimulus grating needs --seq_len to hold whole drift cycles.")
-        if flags.warmup_ms % flags.seq_len or flags.duration_ms % flags.seq_len:
-            raise ValueError("--stimulus grating needs --warmup_ms and --duration_ms in whole --seq_len.")
+    if flags.stimulus == "drifting_grating":
+        if not all(np.isfinite([flags.orientation, flags.phase, flags.temporal_f])):
+            raise ValueError("--orientation, --phase and --temporal_f must be finite.")
+        if flags.temporal_f < 0 or not flags.cpd > 0 or not 0 < flags.contrast <= 1:
+            raise ValueError("Need --temporal_f >= 0, --cpd > 0 and 0 < --contrast <= 1.")
     if flags.output_file and Path(flags.output_file).expanduser().exists():
         raise FileExistsError(flags.output_file)
 
 
 def record_simulation(output_path, flags, neuron_ids, bmtk_ids, initial_state, step,
-                      *, checkpoint="", memory_info=None):
+                      *, checkpoint="", memory_info=None, stimulus_attrs=None):
     """Warm up and stream one trajectory; ``step(state, steps, record)`` advances it.
 
     ``step`` returns ``(state, spikes, voltages)`` with two-dimensional arrays
     in the supplied neuron order, or ``None`` arrays during warm-up. This small
     interface also permits testing the disk/continuity path without a GPU.
     ``memory_info`` optionally queries TensorFlow's GPU allocator statistics.
+    ``stimulus_attrs`` are written as file attributes.
     """
     if flags.seq_len <= 0 or flags.duration_ms <= 0 or flags.warmup_ms < 0:
         raise ValueError("Chunk length and duration must be positive; warm-up must be nonnegative.")
@@ -174,6 +177,7 @@ def record_simulation(output_path, flags, neuron_ids, bmtk_ids, initial_state, s
             duration_ms=flags.duration_ms, completed_steps=0,
             flags_json=json.dumps(settings, default=str, sort_keys=True),
             time_reference="First saved sample is 1 ms after the end of warm-up.",
+            **(stimulus_attrs or {}),
         )
         recording.flush()
         state = initial_state
@@ -246,8 +250,12 @@ def write_chunks(recording, pending, end):
     recording.flush()
 
 
-def make_step(model, probability, dtype, *, seed=3000, run_session=0, strategy=None):
-    """Build state-only warm-up and sequence recording calls sharing one cell."""
+def make_step(model, stimulus, dtype, *, seed=3000, run_session=0, strategy=None):
+    """Build state-only warm-up and sequence recording calls sharing one cell.
+
+    ``stimulus(start, n_steps)`` gives the LGN spike probabilities [n_steps,
+    n_input] of the ms [start, start + n_steps) since the first warm-up step.
+    """
     import tensorflow as tf
     from v1_model_utils import models, tf_utils
 
@@ -258,7 +266,7 @@ def make_step(model, probability, dtype, *, seed=3000, run_session=0, strategy=N
     sequence_count = sequence_model._v1_sequence_output_count
     seeds = tf_utils.DistributedSeedHelper(seed + run_session,
                                           rsnn.cell.noise_stream, rsnn.cell.noise_seed)
-    draw = 0
+    draw = elapsed = 0
 
     def roll_out(probabilities, state, draw_id, record):
         seeds.advance_noise_seed()
@@ -286,10 +294,12 @@ def make_step(model, probability, dtype, *, seed=3000, run_session=0, strategy=N
         return strategy.run(roll_out, args=(probabilities, state, draw_id, record))
 
     def step(state, n_steps, record):
-        nonlocal draw
+        nonlocal draw, elapsed
         draw += 1
-        outputs = distributed_rollout(probability[:n_steps], state,
-                                      tf.constant(draw, tf.int32), record)
+        with strategy.scope():  # Stimuli may build replica-local LGN constants on first use.
+            probabilities = stimulus(elapsed, n_steps)
+        elapsed += n_steps
+        outputs = distributed_rollout(probabilities, state, tf.constant(draw, tf.int32), record)
         if not record:
             return outputs, None, None
         new_state, spikes, voltages = outputs
@@ -298,21 +308,44 @@ def make_step(model, probability, dtype, *, seed=3000, run_session=0, strategy=N
     return step
 
 
-def grating_lgn_probabilities(flags, stim_dataset):
-    """LGN spike probabilities [seq_len, n_input] of a steady drifting grating.
-
-    The LGN filters run over a lead-in of whole seq_len blocks of the same grating,
-    which is cut off, so the block has no onset transient and tiles seamlessly.
-    """
+def gray_stimulus(flags):
+    """The gray screen: one cached block of spontaneous LGN probabilities."""
     import tensorflow as tf
+    import stim_dataset
 
-    lead = flags.seq_len * math.ceil(1000 / flags.seq_len)
-    grating = stim_dataset.DriftingGratingLGN(
-        lead + flags.seq_len, 0, 0, n_input=flags.n_input, data_dir=flags.data_dir,
-        temporal_f=flags.temporal_f, cpd=flags.cpd, contrast=flags.contrast,
-        bmtk_compat=flags.bmtk_compat_lgn, dtype=tf.float32, lgn_backend=flags.lgn_backend)
-    rates = tf.cast(grating.firing_rates(flags.grating_angle, 0.0), tf.float32)[lead:]
-    return -tf.math.expm1(-rates / 1000.0)
+    block = stim_dataset.load_or_compute_spontaneous_lgn_probabilities(
+        seq_len=flags.seq_len, n_input=flags.n_input, data_dir=flags.data_dir,
+        bmtk_compat=flags.bmtk_compat_lgn, seed=flags.seed,
+        output_dtype=tf.float32, lgn_backend=flags.lgn_backend,
+    )
+    return lambda start, n_steps: block[:n_steps], dict(
+        stimulus="gray", stimulus_description="Gray screen (spontaneous LGN activity).")
+
+
+def drifting_grating_stimulus(flags):
+    """One drifting grating, switched on at the first warm-up step."""
+    import tensorflow as tf
+    import stim_dataset
+
+    # The phase at the first warm-up step that reaches --phase at the first saved sample.
+    onset_phase = (flags.phase + 360 * flags.temporal_f * flags.warmup_ms / 1000) % 360
+    grating = stim_dataset.ContinuousDriftingGratingLGN(
+        orientation=flags.orientation, phase=onset_phase, n_input=flags.n_input,
+        data_dir=flags.data_dir, temporal_f=flags.temporal_f, cpd=flags.cpd,
+        contrast=flags.contrast, rotation=flags.rotation, bmtk_compat=flags.bmtk_compat_lgn,
+        dtype=tf.float32, lgn_backend=flags.lgn_backend,
+    )
+    attrs = dict(stimulus="drifting_grating", orientation=flags.orientation,
+                 phase=flags.phase, temporal_f=flags.temporal_f, cpd=flags.cpd,
+                 contrast=flags.contrast, rotation=flags.rotation)
+    attrs["stimulus_description"] = (
+        "Drifting grating from the first warm-up step (gray before it); "
+        "phase is in degrees at the first saved sample.")
+    return grating.probabilities, attrs
+
+
+# --stimulus -> factory(flags) returning (probabilities(start, n_steps), file attributes).
+STIMULI = {"gray": gray_stimulus, "drifting_grating": drifting_grating_stimulus}
 
 
 def main(_):
@@ -340,7 +373,6 @@ def main(_):
     from v1_model_utils import cuda_csr_recurrent, load_sparse, models
     from v1_model_utils import other_v1_utils, spatial_layout, training_utils
     from v1_model_utils.cuda_prebuild import prebuild_for_run
-    import stim_dataset
 
     if flags.acceleration != "tensorflow":
         prebuild_for_run()
@@ -426,27 +458,21 @@ def main(_):
                 )
             else:
                 tf_utils.restore_and_rebase(tf.train.Checkpoint(model=model), checkpoint, model)
-        if flags.stimulus == "grating":
-            probability = grating_lgn_probabilities(flags, stim_dataset)
-        else:
-            probability = stim_dataset.load_or_compute_spontaneous_lgn_probabilities(
-                seq_len=flags.seq_len, n_input=flags.n_input, data_dir=flags.data_dir,
-                bmtk_compat=flags.bmtk_compat_lgn, seed=flags.seed,
-                output_dtype=tf.float32, lgn_backend=flags.lgn_backend,
-            )
-        step = make_step(model, probability, dtype, seed=flags.seed,
+        stimulus, stimulus_attrs = STIMULI[flags.stimulus](flags)
+        step = make_step(model, stimulus, dtype, seed=flags.seed,
                          run_session=flags.run_session, strategy=strategy)
         initial_state = model.get_layer("rsnn").cell.zero_state(1, dtype=dtype)
 
     output_path = flags.output_file
     if not output_path:
-        stamp = datetime.now(timezone.utc).strftime("prg_%Y%m%d_%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime(f"prg_{flags.stimulus}_%Y%m%d_%H%M%S")
         output_path = REPOSITORY_ROOT / "PRG" / "results" / stamp / "simulation_data.hdf5"
     record_simulation(
         output_path, flags, layout.new_to_old[output_ids],
         np.asarray(network["tf_id_to_bmtk_id"])[output_ids], initial_state, step,
         checkpoint=checkpoint,
         memory_info=(lambda: tf.config.experimental.get_memory_info("GPU:0")) if gpus else None,
+        stimulus_attrs=stimulus_attrs,
     )
 
 

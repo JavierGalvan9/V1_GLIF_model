@@ -337,6 +337,46 @@ class DriftingGratingLGN:
         )
 
 
+class ContinuousDriftingGratingLGN:
+    """Spike probabilities of one drifting grating shown from t = 0, window by window.
+
+    The LGN rate at ms t depends only on the frames t - memory .. t, the
+    support of its temporal kernels. A window [start, start + n_steps) is
+    therefore filtered over the frames from max(0, start - memory), and only
+    its own rows are returned. Before t = 0 the filters see the gray screen
+    their causal padding stands for, so the grating switches on at t = 0 and
+    consecutive windows join exactly, with no filter state carried between them.
+
+    ``phase`` (degrees) is the phase at t = 0; the drift advances the
+    ``DriftingGratingLGN`` phase by -360 temporal_f t / 1000 degrees.
+    Other keyword arguments go to ``DriftingGratingLGN``.
+    """
+
+    def __init__(self, orientation=0.0, phase=0.0, **grating_kwargs):
+        self.orientation, self.phase = orientation, phase
+        self._grating_kwargs = grating_kwargs
+        self._gratings = {}
+        kernels = self._grating(1).lgn.host_constants
+        self.memory = max(len(kernels["dom_temporal_kernels"]),
+                          len(kernels["non_dom_temporal_kernels"])) - 1
+
+    def _grating(self, length):
+        """The ``DriftingGratingLGN`` of `length` ms, its onset at its first frame."""
+        if length not in self._gratings:
+            self._gratings[length] = DriftingGratingLGN(length, 0, 0, **self._grating_kwargs)
+        return self._gratings[length]
+
+    def probabilities(self, start, n_steps):
+        """Float32 spike probabilities [n_steps, n_input] of the ms [start, start + n_steps)."""
+        history = min(start, self.memory)
+        grating = self._grating(history + n_steps)
+        first_frame = start - history
+        # Reduced in float64, so the phase keeps its precision over long recordings.
+        phase = (self.phase - 360 * grating.temporal_f * first_frame / 1000) % 360
+        theta, phase = (tf.constant([value], grating.dtype) for value in (self.orientation, phase))
+        return grating.batch_probabilities(theta[:, None], phase)[0, history:]
+
+
 def generate_drifting_grating_parameters(seed, dtype=tf.float32):
     """The seeded random stream of ``generate_drifting_grating_tuning``, minus the LGN.
 

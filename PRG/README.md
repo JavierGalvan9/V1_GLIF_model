@@ -1,14 +1,15 @@
 # PRG analysis
 
-Record continuous gray-screen activity for future renormalization group analysis.
+Record continuous activity under one visual stimulus (gray screen or a drifting
+grating) for future renormalization group analysis.
 This folder currently provides recording and data-loading tools; PRG analysis
 algorithms are not implemented yet.
 
 ## Files
 
-- [long_gray_simulation.py](long_gray_simulation.py): simulate one continuous
+- [long_simulation.py](long_simulation.py): simulate one continuous
   trajectory and stream core-neuron spikes and voltages to HDF5.
-- [long_gray_simulation.sh](long_gray_simulation.sh): submit a recording job on
+- [long_simulation.sh](long_simulation.sh): submit a recording job on
   Nuredduna.
 - [analysis.ipynb](analysis.ipynb): load recording windows and reconstruct the
   aligned cell-type vector from saved neuron IDs.
@@ -22,7 +23,7 @@ Run the following from the repository root on Nuredduna to restore the trained
 into `PRG/checkpoints/crowd_osi_ckpt/`:
 
 ```bash
-bash PRG/long_gray_simulation.sh --restore_from PRG/checkpoints/crowd_osi_ckpt
+bash PRG/long_simulation.sh --restore_from PRG/checkpoints/crowd_osi_ckpt
 ```
 
 See [checkpoints/README.md](checkpoints/README.md) for its training settings,
@@ -39,38 +40,82 @@ reset and float32 inference.
 For another checkpoint stored in that folder hierarchy:
 
 ```bash
-bash PRG/long_gray_simulation.sh --restore_from PRG/checkpoints/another_checkpoint
+bash PRG/long_simulation.sh --restore_from PRG/checkpoints/another_checkpoint
 ```
 
 Alternatively, specify the checkpoint root and the reference subdirectory:
 
 ```bash
-bash PRG/long_gray_simulation.sh \
+bash PRG/long_simulation.sh \
     --ckpt_dir PRG/checkpoints --restore_from crowd_osi_ckpt
 ```
 
 The launcher activates `neuro_tf221` and submits through `run`, requesting one
 RTX 3090 GPU, eight CPUs, 80 GB RAM, and one hour. Scheduler logs are written to
 `PRG/Out/` and `PRG/Error/`. Recording paths use
-`PRG/results/prg_YYYYMMDD_HHMMSS/simulation_data.hdf5`, with the launch timestamp
-in UTC. Log filenames use the same session name.
+`PRG/results/prg_<stimulus>_YYYYMMDD_HHMMSS/simulation_data.hdf5`, with the
+launch timestamp in UTC. Log filenames use the same session name.
 
 Omit `--restore_from` to record with the untrained model. The shell launcher
 shows help when invoked with no arguments, so pass any desired simulation flag;
 for example:
 
 ```bash
-bash PRG/long_gray_simulation.sh --duration_ms 60000
+bash PRG/long_simulation.sh --duration_ms 60000
 ```
+
+### Stimuli
+
+`--stimulus` selects what the LGN sees. The stimulus starts at the first warm-up
+step and runs without interruption through warm-up and the whole recording.
+
+| `--stimulus` | Description |
+| --- | --- |
+| `gray` | Gray screen: spontaneous LGN activity (default) |
+| `drifting_grating` | One drifting grating, switched on at the first warm-up step |
+
+Drifting-grating flags (training and OSI/DSI defaults):
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--orientation` | 0 | Drift direction in degrees |
+| `--phase` | 0 | Phase in degrees at the first **saved** sample |
+| `--temporal_f` | 2 | Temporal frequency in Hz |
+| `--cpd` | 0.04 | Spatial frequency in cycles per degree |
+| `--contrast` | 0.8 | Contrast, in (0, 1] |
+| `--rotation` | `cw` | Orientation convention used in training |
+
+```bash
+bash PRG/long_simulation.sh --restore_from PRG/checkpoints/crowd_osi_ckpt \
+    --stimulus drifting_grating --orientation 90 --contrast 0.8
+```
+
+No onset transient is cut: before the first warm-up step the LGN sees a gray
+screen, so with `--warmup_ms 0` the recording starts with the grating onset.
+Trim the first time points as needed to analyse stationary activity.
+
+The LGN rate at a given millisecond depends on the preceding stimulus frames
+within its temporal kernels (573 ms for the default 17,400-unit LGN). Each rollout
+therefore computes its LGN input over its own window plus those preceding
+frames of the same grating, and keeps only its own rows. Rollouts join exactly,
+as if the whole trajectory had been filtered at once, and the grating's drift
+stays continuous for any `--seq_len` and `--temporal_f`. LGN spikes are sampled
+anew in every rollout from the session's noise stream.
+
+New stimuli are added as entries of `STIMULI` in
+[long_simulation.py](long_simulation.py): a factory that returns the LGN spike
+probabilities of any window `[start, start + n_steps)` and the stimulus's file
+attributes.
 
 ### Defaults and overrides
 
 | Setting | Default |
 | --- | --- |
+| Stimulus | Gray screen (`--stimulus gray`) |
 | Network data | `GLIF_network_nll_full` |
 | Simulated neurons | 203,816 |
 | Recorded core radius | 400 µm |
-| Discarded warm-up | 5,000 ms |
+| Unsaved warm-up | 5,000 ms |
 | Recorded duration | 60,000 ms |
 | Rollout chunk length | 500 ms |
 | Sampling interval | 1 ms |
@@ -79,7 +124,7 @@ bash PRG/long_gray_simulation.sh --duration_ms 60000
 | Network seed / recording session | 3000 / 0 |
 
 The network state continues from warm-up through every recording chunk. Warm-up
-samples are discarded, and the final chunk is shortened when needed to preserve
+samples are not saved, and the final chunk is shortened when needed to preserve
 the exact requested duration. The full selected network is simulated; only core
 neurons are recorded.
 
@@ -93,7 +138,7 @@ one chunk until the recording ends.
 Pass Python flags through the launcher to change settings:
 
 ```bash
-bash PRG/long_gray_simulation.sh \
+bash PRG/long_simulation.sh \
     --restore_from PRG/checkpoints/crowd_osi_ckpt \
     --warmup_ms 1000 --duration_ms 60000 \
     --seed 3000 --run_session 1 \
@@ -111,7 +156,7 @@ when intentionally recording a model with soft-reset dynamics.
 For all Python options, activate `neuro_tf221` and inspect:
 
 ```bash
-python3 PRG/long_gray_simulation.py --helpfull
+python3 PRG/long_simulation.py --helpfull
 ```
 
 ## HDF5 format
@@ -131,8 +176,10 @@ dimensionless model values, with reset/rest at 0 and threshold at 1; they are
 not millivolts. Cell types are not stored in the recording.
 
 File attributes include `data_dir`, the resolved `checkpoint` prefix (empty for
-untrained runs), `dt_ms`, `warmup_ms`, `duration_ms`, `completed_steps`, and the
-serialized CLI settings in `flags_json`. Voltage units and normalization are
+untrained runs), `dt_ms`, `warmup_ms`, `duration_ms`, `completed_steps`, the
+serialized CLI settings in `flags_json`, `stimulus`, and `stimulus_description`.
+Drifting-grating recordings also store `orientation`, `phase` (at the first saved
+sample), `temporal_f`, `cpd`, `contrast`, and `rotation`. Voltage units and normalization are
 also recorded on the voltage dataset. The first saved sample is one step after
 the end of warm-up.
 
