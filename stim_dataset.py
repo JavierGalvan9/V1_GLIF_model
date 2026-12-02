@@ -184,7 +184,7 @@ class DriftingGratingLGN:
 
     def __init__(self, seq_len, pre_delay, post_delay, n_input=17400,
                  data_dir='GLIF_network_nll', temporal_f=2, cpd=0.04, contrast=0.8,
-                 row_size=80, col_size=120, rotation='cw', billeh_phase=False,
+                 row_size=80, col_size=120, rotation='ccw', billeh_phase=False,
                  bmtk_compat=True, dtype=tf.float32, lgn_backend='grating',
                  return_probabilities=False):
         if lgn_backend not in LGN_BACKENDS:
@@ -420,7 +420,7 @@ def generate_drifting_grating_tuning(orientation=None, temporal_f=2, cpd=0.04, c
                                      seq_len=600, pre_delay=50, post_delay=50,
                                      current_input=False, regular=False, n_input=17400, dt=1,
                                      data_dir='GLIF_network_nll',
-                                     bmtk_compat=True, return_firing_rates=False, rotation='cw', billeh_phase=False,
+                                     bmtk_compat=True, return_firing_rates=False, rotation='ccw', billeh_phase=False,
                                      dtype=tf.float32, seed=None, lgn_backend='grating'):
     """ make a drifting gratings stimulus for FR and OSI tuning.
 
@@ -626,7 +626,7 @@ def load_or_compute_osi_dsi_lgn_probabilities(
     post_delay=None,
     n_input=17400,
     data_dir='GLIF_network_nll',
-    rotation='cw',
+    rotation='ccw',
     seed=None,
     output_dtype=tf.float32,
     angles=None,
@@ -719,7 +719,7 @@ def load_or_compute_protocol_phase_lgn_probabilities(
     post_delay,
     n_input=17400,
     data_dir='GLIF_network_nll',
-    rotation='cw',
+    rotation='ccw',
     angles=None,
     n_phases=8,
     bmtk_compat=True,

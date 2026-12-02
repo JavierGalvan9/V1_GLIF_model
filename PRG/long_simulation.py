@@ -93,7 +93,7 @@ def register_flags(flag_values=None):
             define(name, default, help_text, flag_values=flag_values)
     enums = {
         "stimulus": ("gray", ["gray", "drifting_grating"]),
-        "rotation": ("cw", ["cw", "ccw"]),
+        "rotation": ("ccw", ["cw", "ccw"]),
         "dtype": ("float32", ["float16", "float32"]),
         "acceleration": ("auto", ["auto", "cuda", "tensorflow"]),
         "integration_scheme": ("exact", ["exact", "euler"]),

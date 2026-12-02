@@ -180,7 +180,7 @@ def test_empty_batches_and_frame_size(lgn):
 @requires_op
 @pytest.mark.skipif(not cuda_lgn.available(cuda_lgn.GRATING), reason="CUDA grating op unavailable")
 @pytest.mark.parametrize("billeh_phase", [False, True])
-@pytest.mark.parametrize("rotation", ["cw", "ccw"])  # "cw" is the training default
+@pytest.mark.parametrize("rotation", ["cw", "ccw"])
 def test_drifting_grating_backends_agree(strict_float32, rotation, billeh_phase):
     """The grating op, the movie op and the TensorFlow filters give the same grating
     probabilities, and the CUDA paths the same spikes with or without return_probabilities."""

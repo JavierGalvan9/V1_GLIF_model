@@ -83,7 +83,7 @@ Drifting-grating flags (training and OSI/DSI defaults):
 | `--temporal_f` | 2 | Temporal frequency in Hz |
 | `--cpd` | 0.04 | Spatial frequency in cycles per degree |
 | `--contrast` | 0.8 | Contrast, in (0, 1] |
-| `--rotation` | `cw` | Orientation convention used in training |
+| `--rotation` | `ccw` | Orientation convention used in training |
 
 ```bash
 bash PRG/long_simulation.sh --restore_from PRG/checkpoints/crowd_osi_ckpt \

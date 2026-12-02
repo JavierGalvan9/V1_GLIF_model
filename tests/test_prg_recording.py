@@ -197,7 +197,7 @@ def test_cli_defaults():
     assert options.stimulus == "gray"
     grating = (options.orientation, options.phase, options.temporal_f, options.cpd,
                options.contrast, options.rotation)
-    assert grating == (0, 0, 2, 0.04, 0.8, "cw")
+    assert grating == (0, 0, 2, 0.04, 0.8, "ccw")
 
 
 def test_drifting_grating_stimulus_reaches_phase_at_first_saved_sample(monkeypatch):
@@ -365,7 +365,7 @@ def test_launcher_quotes_arguments_without_submitting_a_job(
     assert result.returncode == 0, result.stderr
     submitted = json.loads(captured.read_text())
     assert submitted[:10] == [
-        "-g", "1", "-G", "rtx3090", "-c", "8", "-m", "80", "-t", "1:00",
+        "-g", "1", "-G", "rtxpro6000", "-c", "8", "-m", "80", "-t", "1:00",
     ]
     command = shlex.split(submitted[-1])
     assert command[:3] == ["python3", "-u", "PRG/long_simulation.py"]
