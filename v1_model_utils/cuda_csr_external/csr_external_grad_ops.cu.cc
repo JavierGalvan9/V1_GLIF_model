@@ -255,7 +255,7 @@ __host__ __forceinline__ int DirectWeightTile(int64_t batch, int64_t n_rows) {
 constexpr int kDirectSpan = 32;
 
 template <typename T, int kBasis, int kTile, bool kGuard>
-__global__ void WeightBackwardDirectKernel(
+__device__ __forceinline__ void WeightBackwardDirect(
     int64_t batch_size, int first, int64_t n_pre, int n_post, int n_basis,
     const T* activity, const T* current_grad, const uint32* post_ids,
     const uint8* synapse_types, const uint32* row_splits, const uint32* edge_ids,
@@ -306,6 +306,48 @@ __global__ void WeightBackwardDirectKernel(
       }
     }
     weight_grad[edge] = total;
+  }
+}
+
+// The entry points of WeightBackwardDirect, one per launch width. FP16 blocks
+// have kThreads threads, so its bound holds every variant to the registers such
+// a block allows: unbounded, ptxas gave some variants up to 239 per thread
+// (which ones depends on the target architecture) and their launches were
+// refused. FP32 blocks have 256 threads, which fit any allocation, and stay
+// unbounded so their code is unchanged: a bound of 256 reallocates registers
+// (40 to 112 in some variants) and moves FP32 timings both ways.
+template <typename T, int kBasis, int kTile, bool kGuard>
+__global__ void WeightBackwardDirectKernel(
+    int64_t batch_size, int first, int64_t n_pre, int n_post, int n_basis,
+    const T* activity, const T* current_grad, const uint32* post_ids,
+    const uint8* synapse_types, const uint32* row_splits, const uint32* edge_ids,
+    const uint32* nonempty_rows, int64_t n_rows, uint32 splits, const float* basis,
+    float* weight_grad) {
+  WeightBackwardDirect<T, kBasis, kTile, kGuard>(
+      batch_size, first, n_pre, n_post, n_basis, activity, current_grad, post_ids,
+      synapse_types, row_splits, edge_ids, nonempty_rows, n_rows, splits, basis,
+      weight_grad);
+}
+
+template <int kBasis, int kTile, bool kGuard>
+__global__ __launch_bounds__(kThreads) void WeightBackwardDirectHalfKernel(
+    int64_t batch_size, int first, int64_t n_pre, int n_post, int n_basis,
+    const Eigen::half* activity, const Eigen::half* current_grad,
+    const uint32* post_ids, const uint8* synapse_types, const uint32* row_splits,
+    const uint32* edge_ids, const uint32* nonempty_rows, int64_t n_rows,
+    uint32 splits, const float* basis, float* weight_grad) {
+  WeightBackwardDirect<Eigen::half, kBasis, kTile, kGuard>(
+      batch_size, first, n_pre, n_post, n_basis, activity, current_grad, post_ids,
+      synapse_types, row_splits, edge_ids, nonempty_rows, n_rows, splits, basis,
+      weight_grad);
+}
+
+template <typename T, int kBasis, int kTile, bool kGuard>
+constexpr auto DirectWeightKernel() {
+  if constexpr (std::is_same<T, Eigen::half>::value) {
+    return WeightBackwardDirectHalfKernel<kBasis, kTile, kGuard>;
+  } else {
+    return WeightBackwardDirectKernel<T, kBasis, kTile, kGuard>;
   }
 }
 
@@ -916,10 +958,10 @@ Status LaunchWeightBackward(
     return OkStatus();
   }
   const uint32 splits = RowSplitCount(n_rows);
-  // kDirectSpan samples per launch; see WeightBackwardDirectKernel.
+  // kDirectSpan samples per launch; see WeightBackwardDirect.
 #define LAUNCH_DIRECT_SPAN(TILE, GUARD)                                              \
   TF_RETURN_IF_ERROR(GpuLaunchKernel(                                                \
-      WeightBackwardDirectKernel<T, kBasis, TILE, GUARD>,                            \
+      (DirectWeightKernel<T, kBasis, TILE, GUARD>()),                                \
       dim3(static_cast<unsigned>(n_rows), splits), LaunchThreads<T>(), 0,            \
       device.stream(), batch, static_cast<int>(first), activity.dim_size(1), n_post, \
       n_basis, activity.flat<T>().data(), current_grad.flat<T>().data(),             \
@@ -1226,7 +1268,7 @@ __global__ __launch_bounds__(128) void BkgWeightBackwardIncomingKernel(
 }
 
 // The FP32 form: ExternalCsrWeightBackward's FP32 (direct) order instead of
-// the lanes, i.e. WeightBackwardDirectKernel's sums with its tile kTile, so
+// the lanes, i.e. WeightBackwardDirect's sums with its tile kTile, so
 // the two agree bit for bit. One thread per post, as above.
 template <typename T, int kTile, bool kStaged>
 __global__ __launch_bounds__(128) void BkgWeightBackwardIncomingTiledKernel(
@@ -1256,7 +1298,7 @@ __global__ __launch_bounds__(128) void BkgWeightBackwardIncomingTiledKernel(
       for (int r = 0; r < 4; ++r) row[k][r] = basis[type * 4 + r];
     }
     float total[kEdges] = {};
-    // As in WeightBackwardDirectKernel: only the last, partial tile is guarded.
+    // As in WeightBackwardDirect: only the last, partial tile is guarded.
     const auto add_tile = [&](int first, auto guard) {
       float tile[kEdges] = {};
 #pragma unroll
